@@ -1,0 +1,88 @@
+Issue Type,Summary,Description,Story Points,Labels,Sprint
+Story,Set up the solution structure and CI build,"As a developer, I want a layered .NET 10 solution with a CI build, so every change is compiled and tested.
+
+Acceptance criteria:
+* Domain, Application, Infrastructure and Api projects with one-way references
+* Warnings are treated as errors
+* GitHub Actions builds and tests on every push and pull request",3,api devops,BA Sprint 1
+Story,Run SQL Server in Docker and model the schema with EF Core,"As a developer, I want a local SQL Server and an EF Core model, so the schema is versioned in migrations.
+
+Acceptance criteria:
+* docker compose up -d starts SQL Server 2022
+* InitialCreate migration creates Users, Services, AvailabilityRules, BlockedDates and Bookings
+* The ten Coach4Improvement services and the working hours are seeded",5,database,BA Sprint 1
+Story,List the bookable services,"As a client, I want to see the services on offer, so I can choose what to book.
+
+Acceptance criteria:
+* GET /api/services returns active services only
+* No sign-in needed",1,api,BA Sprint 1
+Story,Show free slots from a T-SQL stored procedure,"As a client, I want to see the free slots for each day, so I can pick a time that suits me.
+
+Acceptance criteria:
+* dbo.usp_GetAvailableSlots expands the weekly rules into slots
+* Blocked days, booked slots and slots in the past are removed
+* GET /api/availability returns every day in the range, including full days
+* Ranges over 62 days are rejected with 400",8,database api,BA Sprint 1
+Story,Register and sign in with JWT,"As a client, I want an account, so my bookings are tied to me.
+
+Acceptance criteria:
+* POST /api/auth/register and /api/auth/login return a signed JWT
+* Passwords are hashed (PBKDF2, per-password salt)
+* Unknown email and wrong password return the same 401
+* Sign-in attempts are rate limited per IP",5,api security,BA Sprint 1
+Story,Book a slot without double booking,"As a client, I want to book a free slot, so my consultation is confirmed.
+
+Acceptance criteria:
+* POST /api/bookings requires sign-in and returns 201
+* A taken or past slot returns 409 or 400
+* A filtered unique index stops two confirmed bookings in one slot, even under concurrent requests",8,api database,BA Sprint 1
+Story,Unit test the booking rules with xUnit and Moq,"As a developer, I want the business rules unit tested, so I can change code safely.
+
+Acceptance criteria:
+* Services are tested with mocked repositories, clock and token service
+* Every failure path of create and cancel is covered",3,testing,BA Sprint 1
+Story,Cancel a booking,"As a client, I want to cancel a booking, so the slot is freed for someone else.
+
+Acceptance criteria:
+* The owner or an admin can cancel before the start time
+* Other clients get 404
+* The slot shows as free again
+* A concurrent change returns 409 (rowversion)",3,api,BA Sprint 2
+Story,Manage working hours and blocked days,"As the coach, I want to set my working hours and block days off, so clients only see times I can do.
+
+Acceptance criteria:
+* Admin endpoints replace the weekly rules; overlapping windows are rejected
+* Admin endpoints block and unblock whole days
+* Clients get 403 on admin endpoints",5,api admin,BA Sprint 2
+Story,Reporting views for the coach,"As the coach, I want to see upcoming bookings and daily totals, so I can plan my week.
+
+Acceptance criteria:
+* dbo.vw_UpcomingBookings and dbo.vw_DailyBookingSummary are created by a migration
+* Admin endpoints read them through EF Core keyless entities",5,database admin,BA Sprint 2
+Story,Integration tests against a real SQL Server,"As a developer, I want end-to-end tests against SQL Server, so the stored procedure, views and indexes are proven.
+
+Acceptance criteria:
+* Testcontainers starts SQL Server for the test run
+* Tests go through HTTP, EF Core and SQL Server
+* A race test proves only one of several concurrent bookings wins",5,testing,BA Sprint 2
+Story,Document the API in Swagger with JWT,"As a front-end developer, I want interactive API docs, so I can try endpoints without reading the code.
+
+Acceptance criteria:
+* Swagger UI lists every endpoint with XML comments
+* The Authorize button accepts a bearer token",2,api,BA Sprint 2
+Story,Deploy to Azure App Service and Azure SQL from GitHub Actions,"As the team, we want every merge to main deployed automatically, so releases are repeatable.
+
+Acceptance criteria:
+* GitHub Actions signs in to Azure with OIDC (no stored passwords)
+* An EF Core migrations bundle updates Azure SQL before the app deploys
+* The app deploys to Azure App Service and the /health smoke test passes",8,devops azure,BA Sprint 2
+Story,Point the Coach4Improvement front end at the API,"As a client of the website, I want the booking page to use the new API, so bookings go through one system.
+
+Acceptance criteria:
+* Setting VITE_BOOKING_API_URL switches sign-in and booking to the API
+* Work happens on a branch; the live site is unchanged",5,frontend,BA Sprint 2
+Story,Write the README and sprint review notes,"As a reviewer, I want clear documentation, so I can run the project and see how it was delivered.
+
+Acceptance criteria:
+* README covers architecture, SOLID and DI, running locally, tests, CI/CD and Azure setup
+* Each sprint has review notes",2,docs,BA Sprint 2
