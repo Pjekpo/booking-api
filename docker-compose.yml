@@ -1,0 +1,22 @@
+# Local SQL Server for development. Start it with: docker compose up -d
+# The password matches appsettings.Development.json and is for local use only.
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: booking-api-sql
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "BookingApi_Dev_Pa55word!"
+    ports:
+      - "1433:1433"
+    volumes:
+      - booking-api-sql-data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+volumes:
+  booking-api-sql-data:
