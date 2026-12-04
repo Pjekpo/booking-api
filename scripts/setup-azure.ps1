@@ -1,0 +1,254 @@
+<#
+  setup-azure.ps1
+  One-time Azure setup for Booking API: resource group, free Azure SQL database, App Service (Linux, .NET 10),
+  app settings, and a GitHub Actions identity that signs in with OIDC. If the GitHub CLI (gh) is signed in,
+  it also sets the repo's secrets and variables and starts the deploy.
+
+  Run after `az login`, from the repo folder:
+      powershell -ExecutionPolicy Bypass -File .\scripts\setup-azure.ps1
+
+  Safe to re-run: existing resources are reused, the JWT key and admin password are kept,
+  and the SQL admin password is reset so every connection string stays in step.
+#>
+param(
+    [string]$Suffix = "pjekpo",
+    [string]$Location = "uksouth",
+    [string]$AdminEmail = "praiseekpo2@gmail.com",
+    [string]$GitHubRepo = "Pjekpo/booking-api"
+)
+
+$ErrorActionPreference = "Stop"
+
+$ResourceGroup  = "rg-booking-api"
+$PlanName       = "plan-booking-api"
+$AppName        = "booking-api-$Suffix"
+$SqlServer      = "sql-booking-api-$Suffix"
+$Database       = "BookingDb"
+$SqlAdmin       = "bookingadmin"
+$IdentityName   = "github-booking-api"
+$CredentialName = "github-production"
+
+function Write-Step([string]$Message) {
+    Write-Host ""
+    Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+# Runs az and stops the script if it fails (az prints the reason).
+function Invoke-Az {
+    $output = & az @args
+    if ($LASTEXITCODE -ne 0) {
+        throw "Stopped: 'az $($args[0]) $($args[1]) $($args[2])' failed. The reason is printed above."
+    }
+    return $output
+}
+
+# Runs az with JSON output and returns PowerShell objects.
+function Get-AzJson {
+    $json = (Invoke-Az @args -o json) | Out-String
+    if ([string]::IsNullOrWhiteSpace($json)) { return @() }
+    return ($json | ConvertFrom-Json)
+}
+
+# Letters and digits only, so values survive being passed through az.cmd untouched.
+function New-Secret([int]$Length) {
+    $chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789".ToCharArray()
+    $bytes = New-Object byte[] $Length
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    return -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
+}
+
+function Test-GitHubCli {
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { return $false }
+    $ErrorActionPreference = "Continue"
+    & gh auth status *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# ---------------------------------------------------------------------------------------------
+Write-Step "Checking your Azure sign-in"
+$account = Get-AzJson account show
+$SubscriptionId = $account.id
+$TenantId = $account.tenantId
+Write-Host "Subscription: $($account.name) ($SubscriptionId)"
+Write-Host "This creates or reuses, in $Location :"
+Write-Host "  - resource group $ResourceGroup"
+Write-Host "  - SQL server $SqlServer with the free database $Database (pauses at the free limit, never bills)"
+Write-Host "  - App Service plan $PlanName (Linux, free F1) and web app $AppName"
+Write-Host "  - app registration $IdentityName for GitHub Actions (Contributor on $ResourceGroup only)"
+$answer = Read-Host "Continue? (y/n)"
+if ($answer -notmatch '^(y|yes)$') {
+    Write-Host "Stopped. Nothing was created."
+    exit 1
+}
+
+Write-Step "Registering the SQL and Web providers (the first time can take a few minutes)"
+Invoke-Az provider register --namespace Microsoft.Sql --wait
+Invoke-Az provider register --namespace Microsoft.Web --wait
+
+Write-Step "Resource group $ResourceGroup"
+Invoke-Az group create --name $ResourceGroup --location $Location -o none
+$ResourceGroupId = Invoke-Az group show --name $ResourceGroup --query id -o tsv
+
+# ---------------------------------------------------------------------------------------------
+Write-Step "Azure SQL server $SqlServer"
+$SqlPassword = "Bk7" + (New-Secret 21)
+$servers = Get-AzJson sql server list --resource-group $ResourceGroup
+if ($servers.name -contains $SqlServer) {
+    Write-Host "Already exists. Setting a new admin password so the connection strings below are current."
+    Invoke-Az sql server update --resource-group $ResourceGroup --name $SqlServer --admin-password $SqlPassword -o none
+}
+else {
+    Write-Host "Creating (about a minute). If the name is taken, re-run with -Suffix <something-else>."
+    Invoke-Az sql server create --resource-group $ResourceGroup --name $SqlServer --location $Location `
+        --admin-user $SqlAdmin --admin-password $SqlPassword -o none
+}
+
+# 0.0.0.0 is Azure's shorthand for "services inside Azure", which lets the web app connect.
+Invoke-Az sql server firewall-rule create --resource-group $ResourceGroup --server $SqlServer `
+    --name AllowAzureServices --start-ip-address 0.0.0.0 --end-ip-address 0.0.0.0 -o none
+
+Write-Step "Free Azure SQL database $Database"
+$databases = Get-AzJson sql db list --resource-group $ResourceGroup --server $SqlServer
+if ($databases.name -contains $Database) {
+    Write-Host "Already exists."
+}
+else {
+    Invoke-Az sql db create --resource-group $ResourceGroup --server $SqlServer --name $Database `
+        --edition GeneralPurpose --family Gen5 --capacity 2 --compute-model Serverless `
+        --use-free-limit true --free-limit-exhaustion-behavior AutoPause -o none
+}
+
+$ConnectionString = "Server=tcp:$SqlServer.database.windows.net,1433;Initial Catalog=$Database;" +
+    "User ID=$SqlAdmin;Password=$SqlPassword;Encrypt=True;TrustServerCertificate=False;Connection Timeout=60;"
+
+# ---------------------------------------------------------------------------------------------
+Write-Step "App Service plan $PlanName (Linux, free F1)"
+$plans = Get-AzJson appservice plan list --resource-group $ResourceGroup
+if ($plans.name -contains $PlanName) {
+    Write-Host "Already exists."
+}
+else {
+    Invoke-Az appservice plan create --resource-group $ResourceGroup --name $PlanName --location $Location `
+        --is-linux --sku F1 -o none
+}
+
+Write-Step "Web app $AppName"
+$runtimes = Get-AzJson webapp list-runtimes --os linux
+$Runtime = $runtimes | Where-Object { $_ -like "DOTNETCORE:10*" } | Select-Object -First 1
+if (-not $Runtime) { throw "App Service doesn't list a .NET 10 Linux runtime. Check: az webapp list-runtimes --os linux" }
+
+$apps = Get-AzJson webapp list --resource-group $ResourceGroup
+if ($apps.name -contains $AppName) {
+    Write-Host "Already exists."
+}
+else {
+    Write-Host "Creating with runtime $Runtime. If the name is taken, re-run with -Suffix <something-else>."
+    Invoke-Az webapp create --resource-group $ResourceGroup --plan $PlanName --name $AppName --runtime $Runtime -o none
+}
+Invoke-Az webapp update --resource-group $ResourceGroup --name $AppName --https-only true -o none
+Invoke-Az webapp config set --resource-group $ResourceGroup --name $AppName --startup-file "dotnet BookingApi.Api.dll" -o none
+
+Write-Step "App settings and connection string"
+$settings = Get-AzJson webapp config appsettings list --resource-group $ResourceGroup --name $AppName
+$JwtKey = ($settings | Where-Object { $_.name -eq "Jwt__SigningKey" } | Select-Object -First 1).value
+if (-not $JwtKey) { $JwtKey = New-Secret 64 }
+$AdminPassword = ($settings | Where-Object { $_.name -eq "Admin__Password" } | Select-Object -First 1).value
+if (-not $AdminPassword) { $AdminPassword = "Ad9" + (New-Secret 17) }
+
+Invoke-Az webapp config connection-string set --resource-group $ResourceGroup --name $AppName `
+    --connection-string-type SQLAzure --settings "BookingDb=$ConnectionString" -o none
+Invoke-Az webapp config appsettings set --resource-group $ResourceGroup --name $AppName --settings `
+    "Jwt__SigningKey=$JwtKey" `
+    "Admin__Email=$AdminEmail" `
+    "Admin__Password=$AdminPassword" `
+    "Cors__AllowedOrigins__0=https://coach4improvement.co.uk" `
+    "Cors__AllowedOrigins__1=http://localhost:5173" -o none
+
+# ---------------------------------------------------------------------------------------------
+Write-Step "GitHub Actions identity $IdentityName (OIDC: no stored Azure passwords)"
+$registrations = @(Get-AzJson ad app list --display-name $IdentityName)
+$ClientId = if ($registrations.Count -gt 0) { $registrations[0].appId } else { $null }
+if (-not $ClientId) {
+    $ClientId = Invoke-Az ad app create --display-name $IdentityName --query appId -o tsv
+}
+
+$principals = @(Get-AzJson ad sp list --filter "appId eq '$ClientId'")
+if ($principals.Count -eq 0) {
+    Invoke-Az ad sp create --id $ClientId -o none
+}
+$PrincipalId = Invoke-Az ad sp show --id $ClientId --query id -o tsv
+
+$assignments = @(Get-AzJson role assignment list --assignee $PrincipalId --scope $ResourceGroupId --role Contributor)
+if ($assignments.Count -eq 0) {
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        & az role assignment create --assignee-object-id $PrincipalId --assignee-principal-type ServicePrincipal `
+            --role Contributor --scope $ResourceGroupId -o none
+        if ($LASTEXITCODE -eq 0) { break }
+        if ($attempt -eq 6) { throw "Couldn't give $IdentityName access to $ResourceGroup." }
+        Write-Host "The new identity isn't ready yet, retrying in 15 seconds..."
+        Start-Sleep -Seconds 15
+    }
+}
+
+$credentials = @(Get-AzJson ad app federated-credential list --id $ClientId)
+if ($credentials.name -notcontains $CredentialName) {
+    $credentialFile = Join-Path ([System.IO.Path]::GetTempPath()) "booking-api-federated-credential.json"
+    $credentialJson = @{
+        name      = $CredentialName
+        issuer    = "https://token.actions.githubusercontent.com"
+        subject   = "repo:${GitHubRepo}:environment:production"
+        audiences = @("api://AzureADTokenExchange")
+    } | ConvertTo-Json
+    [System.IO.File]::WriteAllText($credentialFile, $credentialJson)
+    Invoke-Az ad app federated-credential create --id $ClientId --parameters "@$credentialFile" -o none
+    Remove-Item $credentialFile
+}
+
+# ---------------------------------------------------------------------------------------------
+$secrets = [ordered]@{
+    AZURE_CLIENT_ID             = $ClientId
+    AZURE_TENANT_ID             = $TenantId
+    AZURE_SUBSCRIPTION_ID       = $SubscriptionId
+    AZURE_SQL_CONNECTION_STRING = $ConnectionString
+}
+$variables = [ordered]@{
+    AZURE_RESOURCE_GROUP = $ResourceGroup
+    AZURE_SQL_SERVER     = $SqlServer
+    AZURE_WEBAPP_NAME    = $AppName
+}
+
+Write-Step "GitHub secrets and variables for $GitHubRepo"
+if (Test-GitHubCli) {
+    foreach ($name in $secrets.Keys) {
+        & gh secret set $name --repo $GitHubRepo --body $secrets[$name]
+        if ($LASTEXITCODE -ne 0) { throw "Couldn't set the GitHub secret $name." }
+    }
+    foreach ($name in $variables.Keys) {
+        & gh variable set $name --repo $GitHubRepo --body $variables[$name]
+        if ($LASTEXITCODE -ne 0) { throw "Couldn't set the GitHub variable $name." }
+    }
+    & gh workflow run ci-cd.yml --repo $GitHubRepo --ref main
+    Write-Host "Set. The CI/CD run has started: https://github.com/$GitHubRepo/actions"
+}
+else {
+    Write-Host "The GitHub CLI isn't signed in here, so add these by hand:"
+    Write-Host "https://github.com/$GitHubRepo/settings/secrets/actions" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "Secrets tab > New repository secret:" -ForegroundColor Yellow
+    foreach ($name in $secrets.Keys) { Write-Host "  $name"; Write-Host "      $($secrets[$name])" }
+    Write-Host ""
+    Write-Host "Variables tab > New repository variable:" -ForegroundColor Yellow
+    foreach ($name in $variables.Keys) { Write-Host "  $name"; Write-Host "      $($variables[$name])" }
+    Write-Host ""
+    Write-Host "Then go to Actions > CI/CD > Run workflow (branch: main)."
+}
+
+# ---------------------------------------------------------------------------------------------
+$HostName = Invoke-Az webapp show --resource-group $ResourceGroup --name $AppName --query defaultHostName -o tsv
+Write-Step "Done"
+Write-Host "Swagger (live once the deploy job finishes): https://$HostName/swagger"
+Write-Host "API admin sign-in:  $AdminEmail  /  $AdminPassword"
+Write-Host "SQL admin:          $SqlAdmin  /  $SqlPassword"
+Write-Host "Save both passwords in your password manager, then clear this window."

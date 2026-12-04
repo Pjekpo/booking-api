@@ -15,8 +15,13 @@ internal sealed class DesignTimeDbContextFactory : IDesignTimeDbContextFactory<B
         var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__BookingDb")
             ?? "Server=localhost,1433;Database=BookingDb;User Id=sa;Password=BookingApi_Dev_Pa55word!;TrustServerCertificate=True";
 
+        // The migrations bundle uses this factory in the pipeline. The free Azure SQL tier pauses
+        // when idle and rejects connections while it resumes, so retry for up to a few minutes.
         var options = new DbContextOptionsBuilder<BookingDbContext>()
-            .UseSqlServer(connectionString)
+            .UseSqlServer(connectionString, sql => sql.EnableRetryOnFailure(
+                maxRetryCount: 8,
+                maxRetryDelay: TimeSpan.FromSeconds(30),
+                errorNumbersToAdd: null))
             .Options;
 
         return new BookingDbContext(options);

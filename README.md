@@ -166,77 +166,28 @@ The app itself never runs migrations in Azure, so its database login does not ne
 
 ## Deploy to Azure
 
-One-time setup with the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli). Run `az login` first. Names must be globally unique, so change the suffix.
+One-time setup from Windows PowerShell. You need the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) signed in (`az login`). If the [GitHub CLI](https://cli.github.com) is signed in too (`gh auth login`), the script also fills in the GitHub secrets and starts the deploy.
 
-```bash
-RG=rg-booking-api
-LOCATION=uksouth
-APP=booking-api-pjekpo
-PLAN=plan-booking-api
-SQL_SERVER=sql-booking-api-pjekpo
-
-az group create --name $RG --location $LOCATION
+```powershell
+git clone https://github.com/Pjekpo/booking-api.git
+cd booking-api
+powershell -ExecutionPolicy Bypass -File .\scripts\setup-azure.ps1
 ```
 
-**1. Azure SQL (free offer).** Go to [aka.ms/azuresqlhub](https://aka.ms/azuresqlhub), choose **Start free**, put it in `rg-booking-api`, create a new server called `$SQL_SERVER` with SQL authentication, name the database `BookingDb`, and set **Behavior when free limit reached** to **Auto-pause**. The free offer gives each database 100,000 vCore seconds of serverless compute and 32 GB of storage a month. Then let Azure services (App Service) reach the server:
+[`scripts/setup-azure.ps1`](scripts/setup-azure.ps1) asks before creating anything and is safe to re-run. It sets up:
 
-```bash
-az sql server firewall-rule create -g $RG -s $SQL_SERVER -n AllowAzureServices \
-  --start-ip-address 0.0.0.0 --end-ip-address 0.0.0.0
-```
+| What | Details |
+| --- | --- |
+| Resource group | `rg-booking-api` in UK South |
+| Azure SQL | Server `sql-booking-api-pjekpo` with the free `BookingDb` database (serverless, set to pause at the monthly free limit instead of billing), plus a firewall rule that lets Azure services connect |
+| App Service | Free Linux F1 plan and the `booking-api-pjekpo` web app on .NET 10, HTTPS only |
+| App settings | Connection string, a generated JWT signing key, the API admin account and the CORS origins |
+| GitHub identity | App registration `github-booking-api` with a federated credential for this repo's `production` environment and Contributor on the resource group only. No client secret exists. |
+| GitHub settings | Secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_SQL_CONNECTION_STRING` and variables `AZURE_RESOURCE_GROUP`, `AZURE_SQL_SERVER`, `AZURE_WEBAPP_NAME`. Set with `gh`, or printed for you to add under Settings > Secrets and variables > Actions. |
 
-**2. App Service (Linux, .NET 10).**
+Azure names are global, so if one is taken, re-run with `-Suffix <something-else>`.
 
-```bash
-az appservice plan create -g $RG -n $PLAN --is-linux --sku F1
-az webapp create -g $RG -p $PLAN -n $APP --runtime "DOTNETCORE:10.0"
-# If the runtime name is rejected, list the current ones: az webapp list-runtimes --os linux
-```
-
-**3. App settings and secrets** (stored in App Service, never in the repo):
-
-```bash
-az webapp config connection-string set -g $RG -n $APP --connection-string-type SQLAzure --settings \
-  BookingDb="Server=tcp:$SQL_SERVER.database.windows.net,1433;Database=BookingDb;User ID=<sql-admin>;Password=<sql-password>;Encrypt=True;TrustServerCertificate=False;Connection Timeout=60;"
-
-az webapp config appsettings set -g $RG -n $APP --settings \
-  Jwt__SigningKey="$(openssl rand -base64 48)" \
-  Admin__Email="<your-admin-email>" \
-  Admin__Password="<a-strong-password>" \
-  Cors__AllowedOrigins__0="https://coach4improvement.co.uk" \
-  Cors__AllowedOrigins__1="http://localhost:5173"
-```
-
-**4. Let GitHub Actions deploy with OIDC** (a federated credential, so no client secret is stored anywhere):
-
-```bash
-SUB=$(az account show --query id -o tsv)
-TENANT=$(az account show --query tenantId -o tsv)
-CLIENT_ID=$(az ad app create --display-name github-booking-api --query appId -o tsv)
-az ad sp create --id $CLIENT_ID
-az role assignment create --assignee $CLIENT_ID --role Contributor \
-  --scope /subscriptions/$SUB/resourceGroups/$RG
-az ad app federated-credential create --id $CLIENT_ID --parameters '{
-  "name": "github-production",
-  "issuer": "https://token.actions.githubusercontent.com",
-  "subject": "repo:Pjekpo/booking-api:environment:production",
-  "audiences": ["api://AzureADTokenExchange"]
-}'
-```
-
-**5. GitHub settings.** In the repo, create an environment called `production`, then add these (the `gh` CLI works too):
-
-```bash
-gh secret set AZURE_CLIENT_ID --body "$CLIENT_ID"
-gh secret set AZURE_TENANT_ID --body "$TENANT"
-gh secret set AZURE_SUBSCRIPTION_ID --body "$SUB"
-gh secret set AZURE_SQL_CONNECTION_STRING --body "<the same connection string as step 3>"
-gh variable set AZURE_RESOURCE_GROUP --body "$RG"
-gh variable set AZURE_SQL_SERVER --body "$SQL_SERVER"
-gh variable set AZURE_WEBAPP_NAME --body "$APP"
-```
-
-Push to `main` (or re-run the workflow) and the deploy job runs. Swagger is then at `https://<your-app-url>/swagger`. On the F1 plan the app sleeps when idle and the free database auto-pauses, so the first request after a quiet spell is slow.
+The next pipeline run on `main` applies the migrations and deploys. Swagger is then at `https://<app-name>.azurewebsites.net/swagger`. On the F1 plan the app sleeps when idle and the free database pauses, so the first request after a quiet spell is slow.
 
 ## Front end
 
