@@ -9,10 +9,15 @@
 
   Safe to re-run: existing resources are reused, the JWT key and admin password are kept,
   and the SQL admin password is reset so every connection string stays in step.
+
+  Azure sometimes stops a region taking new resources (RegionDoesNotAllowProvisioning, or no free quota).
+  When that happens the script moves on to the next region in the list, and puts the web app in the
+  same region as the database.
 #>
 param(
     [string]$Suffix = "pjekpo",
     [string]$Location = "uksouth",
+    [string[]]$FallbackRegions = @("ukwest", "northeurope", "westeurope", "swedencentral", "francecentral"),
     [string]$AdminEmail = "praiseekpo2@gmail.com",
     [string]$GitHubRepo = "Pjekpo/booking-api"
 )
@@ -59,6 +64,20 @@ function New-Secret([int]$Length) {
     return -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
 }
 
+# Runs an az create command without stopping, so a refused region can be retried somewhere else.
+function Invoke-AzCreate {
+    $ErrorActionPreference = "Continue"
+    $output = & az @args 2>&1
+    $exitCode = $LASTEXITCODE
+    $text = ($output | ForEach-Object { "$_" }) -join [Environment]::NewLine
+    return [pscustomobject]@{ Ok = ($exitCode -eq 0); Text = $text }
+}
+
+# True when Azure refused because of the region (capacity or free quota), not because of our input.
+function Test-RegionRefused([string]$Text) {
+    return $Text -match "RegionDoesNotAllowProvisioning|not accepting creation|additional quota|LocationNotAvailableForResourceType|is not available in (the )?(location|region)"
+}
+
 function Test-GitHubCli {
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { return $false }
     $ErrorActionPreference = "Continue"
@@ -72,9 +91,10 @@ $account = Get-AzJson account show
 $SubscriptionId = $account.id
 $TenantId = $account.tenantId
 Write-Host "Subscription: $($account.name) ($SubscriptionId)"
-Write-Host "This creates or reuses, in $Location :"
+$Regions = @($Location) + @($FallbackRegions | Where-Object { $_ -ne $Location })
+Write-Host "This creates or reuses, in $Location (or the next region that accepts new resources: $($FallbackRegions -join ', ')):"
 Write-Host "  - resource group $ResourceGroup"
-Write-Host "  - SQL server $SqlServer with the free database $Database (pauses at the free limit, never bills)"
+Write-Host "  - SQL server $SqlServer with the free database $Database (pauses at the free limit instead of billing)"
 Write-Host "  - App Service plan $PlanName (Linux, free F1) and web app $AppName"
 Write-Host "  - app registration $IdentityName for GitHub Actions (Contributor on $ResourceGroup only)"
 $answer = Read-Host "Continue? (y/n)"
@@ -95,15 +115,31 @@ $ResourceGroupId = Invoke-Az group show --name $ResourceGroup --query id -o tsv
 Write-Step "Azure SQL server $SqlServer"
 $SqlPassword = "Bk7" + (New-Secret 21)
 $servers = Get-AzJson sql server list --resource-group $ResourceGroup
-if ($servers.name -contains $SqlServer) {
-    Write-Host "Already exists. Setting a new admin password so the connection strings below are current."
+$existingServer = $servers | Where-Object { $_.name -eq $SqlServer } | Select-Object -First 1
+if ($existingServer) {
+    $Region = $existingServer.location
+    Write-Host "Already exists in $Region. Setting a new admin password so the connection strings below are current."
     Invoke-Az sql server update --resource-group $ResourceGroup --name $SqlServer --admin-password $SqlPassword -o none
 }
 else {
-    Write-Host "Creating (about a minute). If the name is taken, re-run with -Suffix <something-else>."
-    Invoke-Az sql server create --resource-group $ResourceGroup --name $SqlServer --location $Location `
-        --admin-user $SqlAdmin --admin-password $SqlPassword -o none
+    $Region = $null
+    foreach ($candidate in $Regions) {
+        Write-Host "Creating in $candidate (about a minute)..."
+        $result = Invoke-AzCreate sql server create --resource-group $ResourceGroup --name $SqlServer --location $candidate `
+            --admin-user $SqlAdmin --admin-password $SqlPassword -o none
+        if ($result.Ok) { $Region = $candidate; break }
+        if (Test-RegionRefused $result.Text) {
+            Write-Host "  $candidate isn't accepting new SQL servers right now. Trying the next region." -ForegroundColor Yellow
+            continue
+        }
+        Write-Host $result.Text -ForegroundColor Red
+        throw "Stopped: creating the SQL server failed (reason above). If the name is taken, re-run with -Suffix <something-else>."
+    }
+    if (-not $Region) {
+        throw "None of these regions accepted a new SQL server: $($Regions -join ', '). Re-run with -Location <another-region>."
+    }
 }
+Write-Host "Database region: $Region"
 
 # 0.0.0.0 is Azure's shorthand for "services inside Azure", which lets the web app connect.
 Invoke-Az sql server firewall-rule create --resource-group $ResourceGroup --server $SqlServer `
@@ -126,12 +162,29 @@ $ConnectionString = "Server=tcp:$SqlServer.database.windows.net,1433;Initial Cat
 # ---------------------------------------------------------------------------------------------
 Write-Step "App Service plan $PlanName (Linux, free F1)"
 $plans = Get-AzJson appservice plan list --resource-group $ResourceGroup
-if ($plans.name -contains $PlanName) {
-    Write-Host "Already exists."
+$existingPlan = $plans | Where-Object { $_.name -eq $PlanName } | Select-Object -First 1
+if ($existingPlan) {
+    Write-Host "Already exists in $($existingPlan.location)."
 }
 else {
-    Invoke-Az appservice plan create --resource-group $ResourceGroup --name $PlanName --location $Location `
-        --is-linux --sku F1 -o none
+    # Same region as the database first, so the app and database sit close together.
+    $appRegions = @($Region) + @($Regions | Where-Object { $_ -ne $Region })
+    $planRegion = $null
+    foreach ($candidate in $appRegions) {
+        Write-Host "Creating in $candidate..."
+        $result = Invoke-AzCreate appservice plan create --resource-group $ResourceGroup --name $PlanName --location $candidate `
+            --is-linux --sku F1 -o none
+        if ($result.Ok) { $planRegion = $candidate; break }
+        if (Test-RegionRefused $result.Text) {
+            Write-Host "  $candidate can't take a free Linux plan right now. Trying the next region." -ForegroundColor Yellow
+            continue
+        }
+        Write-Host $result.Text -ForegroundColor Red
+        throw "Stopped: creating the App Service plan failed (reason above)."
+    }
+    if (-not $planRegion) {
+        throw "None of these regions accepted a free Linux App Service plan: $($appRegions -join ', ')."
+    }
 }
 
 Write-Step "Web app $AppName"
