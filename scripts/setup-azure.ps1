@@ -18,7 +18,13 @@
 param(
     [string]$Suffix = "pjekpo",
     [string]$Location = "uksouth",
-    [string[]]$FallbackRegions = @("ukwest", "northeurope", "westeurope", "swedencentral", "francecentral"),
+    # Nearest first: UK, then Europe, then North America. A new subscription is often shut out of the
+    # busiest regions, and the only way to find an open one is to try creating there.
+    [string[]]$FallbackRegions = @(
+        "ukwest", "northeurope", "westeurope", "swedencentral", "francecentral", "germanywestcentral",
+        "norwayeast", "switzerlandnorth", "italynorth", "polandcentral", "spaincentral",
+        "canadacentral", "centralus", "northcentralus", "eastus", "eastus2", "westus2", "westus3", "southcentralus"
+    ),
     [string]$AdminEmail = "praiseekpo2@gmail.com",
     [string]$GitHubRepo = "Pjekpo/booking-api"
 )
@@ -76,7 +82,9 @@ function Invoke-AzCreate {
 
 # True when Azure refused because of the region (capacity or free quota), not because of our input.
 function Test-RegionRefused([string]$Text) {
-    return $Text -match "RegionDoesNotAllowProvisioning|InvalidResourceLocation|not accepting creation|additional quota|LocationNotAvailableForResourceType|is not available in (the )?(location|region)"
+    return $Text -match ("RegionDoesNotAllowProvisioning|InvalidResourceLocation|not accepting creation|" +
+        "locationineligible|not accepting new customers|ProvisioningDisabled|Provisioning is restricted|" +
+        "additional quota|LocationNotAvailableForResourceType|is not available in (the )?(location|region)")
 }
 
 # The first-choice region keeps the plain name; fallback regions add the region, e.g. plan-booking-api-ukwest.
@@ -104,7 +112,7 @@ $SubscriptionId = $account.id
 $TenantId = $account.tenantId
 Write-Host "Subscription: $($account.name) ($SubscriptionId)"
 $Regions = @($Location) + @($FallbackRegions | Where-Object { $_ -ne $Location })
-Write-Host "This creates or reuses, in $Location (or the next region that accepts new resources: $($FallbackRegions -join ', ')):"
+Write-Host "This creates or reuses, in $Location (or the nearest of $($FallbackRegions.Count) other regions that accepts new resources):"
 Write-Host "  - resource group $ResourceGroup"
 Write-Host "  - SQL server $SqlServerBase with the free database $Database (pauses at the free limit instead of billing)"
 Write-Host "  - App Service plan $PlanBase (Linux, free F1) and web app $AppName"
@@ -151,7 +159,8 @@ else {
         throw "Stopped: creating the SQL server failed (reason above). If the name is taken, re-run with -Suffix <something-else>."
     }
     if (-not $Region) {
-        throw "None of these regions accepted a new SQL server: $($Regions -join ', '). Re-run with -Location <another-region>."
+        throw ("None of these regions accepted a new SQL server for this subscription: $($Regions -join ', '). " +
+            "Check https://aka.ms/sqlcapacity, then re-run with -Location <region>.")
     }
 }
 Write-Host "SQL server: $SqlServer (region: $Region)"
