@@ -221,15 +221,24 @@ if ($apps.name -contains $AppName) {
 else {
     # Older Azure CLI versions don't list .NET 10. In that case create the app on the newest .NET the CLI
     # knows, then pin .NET 10 below (that step doesn't depend on the CLI's list).
+    # Newer CLIs return objects whose "config" field (e.g. DOTNETCORE:10.0) goes straight to --runtime;
+    # older ones return plain strings. Handle both.
     $runtimes = @(Get-AzJson webapp list-runtimes --os linux)
-    $dotnetRuntimes = @($runtimes | ForEach-Object { "$_" } | Where-Object { $_ -match '^DOTNETCORE[:|]\d' })
+    $runtimeNames = @($runtimes | ForEach-Object {
+        if ($_ -is [string]) { $_ }
+        elseif ($_.PSObject.Properties.Name -contains "config") { [string]$_.config }
+        else { ($_ | ConvertTo-Json -Compress) }
+    })
+    $dotnetRuntimes = @($runtimeNames | ForEach-Object {
+        if ($_ -match 'DOTNETCORE[:|]\d+(\.\d+)?') { $Matches[0] }
+    } | Select-Object -Unique)
     $createRuntime = $dotnetRuntimes | Where-Object { $_ -match '^DOTNETCORE[:|]10' } | Select-Object -First 1
     if (-not $createRuntime) {
         $createRuntime = $dotnetRuntimes |
             Sort-Object { try { [version](($_ -split '[:|]')[1]) } catch { [version]"0.0" } } -Descending |
             Select-Object -First 1
         if (-not $createRuntime) {
-            Write-Host "Runtimes your Azure CLI returned: $(($runtimes | Select-Object -First 8) -join ', ')"
+            Write-Host "Runtimes your Azure CLI returned: $(($runtimeNames | Select-Object -First 8) -join ', ')"
             throw "Your Azure CLI lists no .NET runtimes for Linux. Run 'az upgrade', then re-run this script."
         }
         $cliVersion = (Get-AzJson version).'azure-cli'
