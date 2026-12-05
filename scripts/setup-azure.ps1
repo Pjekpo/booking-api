@@ -309,18 +309,29 @@ if ($assignments.Count -eq 0) {
     }
 }
 
+# GitHub can present the repo in two subject formats: by name, or with the account and repo IDs
+# (repo:Owner@123/repo@456:...). Register both so the sign-in matches whichever GitHub sends.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$repoInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$GitHubRepo" -Headers @{ "User-Agent" = "booking-api-setup" }
+$subjects = [ordered]@{
+    $CredentialName         = "repo:$($repoInfo.full_name):environment:production"
+    "$CredentialName-ids"   = "repo:$($repoInfo.owner.login)@$($repoInfo.owner.id)/$($repoInfo.name)@$($repoInfo.id):environment:production"
+}
+
 $credentials = @(Get-AzJson ad app federated-credential list --id $ClientId)
-if ($credentials.name -notcontains $CredentialName) {
+foreach ($credName in $subjects.Keys) {
+    if ($credentials.name -contains $credName) { continue }
     $credentialFile = Join-Path ([System.IO.Path]::GetTempPath()) "booking-api-federated-credential.json"
     $credentialJson = @{
-        name      = $CredentialName
+        name      = $credName
         issuer    = "https://token.actions.githubusercontent.com"
-        subject   = "repo:${GitHubRepo}:environment:production"
+        subject   = $subjects[$credName]
         audiences = @("api://AzureADTokenExchange")
     } | ConvertTo-Json
     [System.IO.File]::WriteAllText($credentialFile, $credentialJson)
     Invoke-Az ad app federated-credential create --id $ClientId --parameters "@$credentialFile" -o none
     Remove-Item $credentialFile
+    Write-Host "Added sign-in for $($subjects[$credName])"
 }
 
 # ---------------------------------------------------------------------------------------------
