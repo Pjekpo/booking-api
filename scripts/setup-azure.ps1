@@ -12,7 +12,8 @@
 
   Azure sometimes stops a region taking new resources (RegionDoesNotAllowProvisioning, or no free quota).
   When that happens the script moves on to the next region in the list, and puts the web app in the
-  same region as the database.
+  same region as the database. Azure keeps the name of a refused attempt for a while, so resources
+  created in a fallback region get the region added to their name (sql-booking-api-pjekpo-ukwest).
 #>
 param(
     [string]$Suffix = "pjekpo",
@@ -25,9 +26,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ResourceGroup  = "rg-booking-api"
-$PlanName       = "plan-booking-api"
+$PlanBase       = "plan-booking-api"
 $AppName        = "booking-api-$Suffix"
-$SqlServer      = "sql-booking-api-$Suffix"
+$SqlServerBase  = "sql-booking-api-$Suffix"
 $Database       = "BookingDb"
 $SqlAdmin       = "bookingadmin"
 $IdentityName   = "github-booking-api"
@@ -75,7 +76,18 @@ function Invoke-AzCreate {
 
 # True when Azure refused because of the region (capacity or free quota), not because of our input.
 function Test-RegionRefused([string]$Text) {
-    return $Text -match "RegionDoesNotAllowProvisioning|not accepting creation|additional quota|LocationNotAvailableForResourceType|is not available in (the )?(location|region)"
+    return $Text -match "RegionDoesNotAllowProvisioning|InvalidResourceLocation|not accepting creation|additional quota|LocationNotAvailableForResourceType|is not available in (the )?(location|region)"
+}
+
+# The first-choice region keeps the plain name; fallback regions add the region, e.g. plan-booking-api-ukwest.
+function Get-RegionalName([string]$Base, [string]$Region) {
+    if ($Region -eq $Location) { return $Base }
+    return "$Base-$Region"
+}
+
+# Finds our resource (plain or regional name) in a list returned by az.
+function Find-Ours($Items, [string]$Base) {
+    return $Items | Where-Object { $_.name -eq $Base -or $_.name -like "$Base-*" } | Select-Object -First 1
 }
 
 function Test-GitHubCli {
@@ -94,8 +106,9 @@ Write-Host "Subscription: $($account.name) ($SubscriptionId)"
 $Regions = @($Location) + @($FallbackRegions | Where-Object { $_ -ne $Location })
 Write-Host "This creates or reuses, in $Location (or the next region that accepts new resources: $($FallbackRegions -join ', ')):"
 Write-Host "  - resource group $ResourceGroup"
-Write-Host "  - SQL server $SqlServer with the free database $Database (pauses at the free limit instead of billing)"
-Write-Host "  - App Service plan $PlanName (Linux, free F1) and web app $AppName"
+Write-Host "  - SQL server $SqlServerBase with the free database $Database (pauses at the free limit instead of billing)"
+Write-Host "  - App Service plan $PlanBase (Linux, free F1) and web app $AppName"
+Write-Host "    (in a fallback region the server and plan names end with the region, e.g. -ukwest)"
 Write-Host "  - app registration $IdentityName for GitHub Actions (Contributor on $ResourceGroup only)"
 $answer = Read-Host "Continue? (y/n)"
 if ($answer -notmatch '^(y|yes)$') {
@@ -112,19 +125,21 @@ Invoke-Az group create --name $ResourceGroup --location $Location -o none
 $ResourceGroupId = Invoke-Az group show --name $ResourceGroup --query id -o tsv
 
 # ---------------------------------------------------------------------------------------------
-Write-Step "Azure SQL server $SqlServer"
+Write-Step "Azure SQL server"
 $SqlPassword = "Bk7" + (New-Secret 21)
 $servers = Get-AzJson sql server list --resource-group $ResourceGroup
-$existingServer = $servers | Where-Object { $_.name -eq $SqlServer } | Select-Object -First 1
+$existingServer = Find-Ours $servers $SqlServerBase
 if ($existingServer) {
+    $SqlServer = $existingServer.name
     $Region = $existingServer.location
-    Write-Host "Already exists in $Region. Setting a new admin password so the connection strings below are current."
+    Write-Host "$SqlServer already exists in $Region. Setting a new admin password so the connection strings below are current."
     Invoke-Az sql server update --resource-group $ResourceGroup --name $SqlServer --admin-password $SqlPassword -o none
 }
 else {
     $Region = $null
     foreach ($candidate in $Regions) {
-        Write-Host "Creating in $candidate (about a minute)..."
+        $SqlServer = Get-RegionalName $SqlServerBase $candidate
+        Write-Host "Creating $SqlServer in $candidate (about a minute)..."
         $result = Invoke-AzCreate sql server create --resource-group $ResourceGroup --name $SqlServer --location $candidate `
             --admin-user $SqlAdmin --admin-password $SqlPassword -o none
         if ($result.Ok) { $Region = $candidate; break }
@@ -139,7 +154,7 @@ else {
         throw "None of these regions accepted a new SQL server: $($Regions -join ', '). Re-run with -Location <another-region>."
     }
 }
-Write-Host "Database region: $Region"
+Write-Host "SQL server: $SqlServer (region: $Region)"
 
 # 0.0.0.0 is Azure's shorthand for "services inside Azure", which lets the web app connect.
 Invoke-Az sql server firewall-rule create --resource-group $ResourceGroup --server $SqlServer `
@@ -160,18 +175,20 @@ $ConnectionString = "Server=tcp:$SqlServer.database.windows.net,1433;Initial Cat
     "User ID=$SqlAdmin;Password=$SqlPassword;Encrypt=True;TrustServerCertificate=False;Connection Timeout=60;"
 
 # ---------------------------------------------------------------------------------------------
-Write-Step "App Service plan $PlanName (Linux, free F1)"
+Write-Step "App Service plan (Linux, free F1)"
 $plans = Get-AzJson appservice plan list --resource-group $ResourceGroup
-$existingPlan = $plans | Where-Object { $_.name -eq $PlanName } | Select-Object -First 1
+$existingPlan = Find-Ours $plans $PlanBase
 if ($existingPlan) {
-    Write-Host "Already exists in $($existingPlan.location)."
+    $PlanName = $existingPlan.name
+    Write-Host "$PlanName already exists in $($existingPlan.location)."
 }
 else {
     # Same region as the database first, so the app and database sit close together.
     $appRegions = @($Region) + @($Regions | Where-Object { $_ -ne $Region })
     $planRegion = $null
     foreach ($candidate in $appRegions) {
-        Write-Host "Creating in $candidate..."
+        $PlanName = Get-RegionalName $PlanBase $candidate
+        Write-Host "Creating $PlanName in $candidate..."
         $result = Invoke-AzCreate appservice plan create --resource-group $ResourceGroup --name $PlanName --location $candidate `
             --is-linux --sku F1 -o none
         if ($result.Ok) { $planRegion = $candidate; break }
