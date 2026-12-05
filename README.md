@@ -4,6 +4,8 @@
 
 A consultation booking API in **C# / ASP.NET Core (.NET 10)** on **SQL Server**, deployed to **Azure App Service** with **Azure SQL** by **GitHub Actions**.
 
+**Live API docs:** [booking-api-pjekpo.azurewebsites.net/swagger](https://booking-api-pjekpo.azurewebsites.net/swagger) (free tier, so the first request after a quiet spell takes a few seconds)
+
 It is modelled on the booking flow I built for [Coach4Improvement](https://coach4improvement.co.uk), a CQC compliance consultancy: clients sign in, pick a date, see the free one-hour slots, and book a service. This is a separate demo repository, so the client's live site is untouched.
 
 ## Contents
@@ -178,8 +180,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-azure.ps1
 
 | What | Details |
 | --- | --- |
-| Resource group | `rg-booking-api` in UK South |
-| Azure SQL | Server `sql-booking-api-pjekpo` with the free `BookingDb` database (serverless, set to pause at the monthly free limit instead of billing), plus a firewall rule that lets Azure services connect |
+| Region | UK South first, then the nearest region that accepts new resources (new subscriptions are often shut out of the busiest regions). This deployment runs in Sweden Central. |
+| Resource group | `rg-booking-api` |
+| Azure SQL | Server `sql-booking-api-pjekpo` (plus a region suffix in a fallback region) with the free `BookingDb` database (serverless, set to pause at the monthly free limit instead of billing), plus a firewall rule that lets Azure services connect |
 | App Service | Free Linux F1 plan and the `booking-api-pjekpo` web app on .NET 10, HTTPS only |
 | App settings | Connection string, a generated JWT signing key, the API admin account and the CORS origins |
 | GitHub identity | App registration `github-booking-api` with a federated credential for this repo's `production` environment and Contributor on the resource group only. No client secret exists. |
