@@ -198,7 +198,7 @@ The existing Coach4Improvement React + TypeScript front end calls this API on th
 
 ## Delivery: two-week sprints
 
-The work is organised as two two-week sprints in Jira. [`docs/jira-backlog.csv`](docs/jira-backlog.csv) holds every story with its acceptance criteria and points, ready for Jira's CSV import. Review notes are filled in at each sprint review.
+The work is organised as two two-week sprints in Jira, both now closed with every story done. [`docs/jira-backlog.csv`](docs/jira-backlog.csv) holds every story with its acceptance criteria and points, ready for Jira's CSV import.
 
 ### Sprint 1: book a slot safely (33 points)
 
@@ -214,13 +214,13 @@ The work is organised as two two-week sprints in Jira. [`docs/jira-backlog.csv`]
 | BA-6 | Book a slot without double booking | 8 |
 | BA-7 | Unit test the booking rules with xUnit and Moq | 3 |
 
-**Sprint review notes**
+**Sprint review notes** (closed 5 December 2026)
 
-- Completed:
-- Demo:
-- What went well:
-- What to improve:
-- Carried over:
+- **Completed:** all 7 stories, 33 of 33 points.
+- **Demo:** in Swagger, registered a client, listed the services, loaded free slots from `dbo.usp_GetAvailableSlots`, booked a slot, then booked the same slot again and got a 409.
+- **What went well:** the stored procedure is set based and gives the same results whatever the server's `DATEFIRST` setting. The filtered unique index stops double bookings at the database, not just in code.
+- **What to improve:** every seeded service uses the £150 consultation fee from the live booking form. Real per-service prices are needed from the client.
+- **Carried over:** nothing.
 
 ### Sprint 2: coach tools, reporting and Azure (35 points)
 
@@ -237,10 +237,10 @@ The work is organised as two two-week sprints in Jira. [`docs/jira-backlog.csv`]
 | BA-14 | Point the Coach4Improvement front end at the API | 5 |
 | BA-15 | Write the README and sprint review notes | 2 |
 
-**Sprint review notes**
+**Sprint review notes** (closed 5 December 2026)
 
-- Completed:
-- Demo:
-- What went well:
-- What to improve:
-- Carried over:
+- **Completed:** all 8 stories, 35 of 35 points.
+- **Demo:** the live Swagger on Azure, the admin endpoints (working hours, blocked days, reports from the two views), and the Coach4Improvement booking page booking through the API on its `booking-api` branch.
+- **What went well:** GitHub Actions signs in to Azure with OIDC, so no Azure password is stored anywhere. Database changes ship as an EF Core migrations bundle that runs before the app deploys. The 13 integration tests run against a real SQL Server in CI, including a race test where six simultaneous bookings for one slot leave exactly one.
+- **What to improve:** first-time Azure setup hit four problems, now handled in `scripts/setup-azure.ps1`. Azure refused new SQL servers for this subscription in UK South, UK West, North Europe and West Europe, so the script now tries regions in order (this deployment is in Sweden Central). GitHub's OIDC token used a subject with the account and repo IDs, so both subject formats are registered. Newer Azure CLI versions return runtimes as objects. The deploy job first skipped manual runs.
+- **Carried over:** nothing. Known follow-ups: the front-end branch is not merged, so the live site still books through Supabase, and booking emails are not sent when the site uses the API.
