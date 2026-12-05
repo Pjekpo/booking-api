@@ -82,8 +82,8 @@ jobs:
   deploy:
     name: Deploy to Azure
     needs: build-and-test
-    # Runs on pushes to main once the Azure variables are set (see README: Deploy to Azure).
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AZURE_WEBAPP_NAME != ''
+    # Runs for pushes to main and manual runs on main, once the Azure variables are set (see README: Deploy to Azure).
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.AZURE_WEBAPP_NAME != ''
     runs-on: ubuntu-latest
     environment:
       name: production
