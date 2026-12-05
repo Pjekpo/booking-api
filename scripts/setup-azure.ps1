@@ -213,21 +213,50 @@ else {
     }
 }
 
-Write-Step "Web app $AppName"
-$runtimes = Get-AzJson webapp list-runtimes --os linux
-$Runtime = $runtimes | Where-Object { $_ -like "DOTNETCORE:10*" } | Select-Object -First 1
-if (-not $Runtime) { throw "App Service doesn't list a .NET 10 Linux runtime. Check: az webapp list-runtimes --os linux" }
-
+Write-Step "Web app $AppName (.NET 10 on Linux)"
 $apps = Get-AzJson webapp list --resource-group $ResourceGroup
 if ($apps.name -contains $AppName) {
     Write-Host "Already exists."
 }
 else {
-    Write-Host "Creating with runtime $Runtime. If the name is taken, re-run with -Suffix <something-else>."
-    Invoke-Az webapp create --resource-group $ResourceGroup --plan $PlanName --name $AppName --runtime $Runtime -o none
+    # Older Azure CLI versions don't list .NET 10. In that case create the app on the newest .NET the CLI
+    # knows, then pin .NET 10 below (that step doesn't depend on the CLI's list).
+    $runtimes = @(Get-AzJson webapp list-runtimes --os linux)
+    $dotnetRuntimes = @($runtimes | ForEach-Object { "$_" } | Where-Object { $_ -match '^DOTNETCORE[:|]\d' })
+    $createRuntime = $dotnetRuntimes | Where-Object { $_ -match '^DOTNETCORE[:|]10' } | Select-Object -First 1
+    if (-not $createRuntime) {
+        $createRuntime = $dotnetRuntimes |
+            Sort-Object { try { [version](($_ -split '[:|]')[1]) } catch { [version]"0.0" } } -Descending |
+            Select-Object -First 1
+        if (-not $createRuntime) {
+            Write-Host "Runtimes your Azure CLI returned: $(($runtimes | Select-Object -First 8) -join ', ')"
+            throw "Your Azure CLI lists no .NET runtimes for Linux. Run 'az upgrade', then re-run this script."
+        }
+        $cliVersion = (Get-AzJson version).'azure-cli'
+        Write-Host "Your Azure CLI ($cliVersion) only lists up to $createRuntime, so the app starts on that and is switched to .NET 10 next."
+    }
+    Write-Host "Creating with $createRuntime. If the name is taken, re-run with -Suffix <something-else>."
+    $runtimeArg = $createRuntime
+    if ($createRuntime -match '\|') {
+        # Old CLI format (DOTNETCORE|8.0): pass it via a file so az.cmd doesn't read "|" as a pipe.
+        $runtimeFile = Join-Path ([System.IO.Path]::GetTempPath()) "booking-api-runtime.txt"
+        [System.IO.File]::WriteAllText($runtimeFile, $createRuntime)
+        $runtimeArg = "@$runtimeFile"
+    }
+    Invoke-Az webapp create --resource-group $ResourceGroup --plan $PlanName --name $AppName --runtime $runtimeArg -o none
+    if ($runtimeFile) { Remove-Item $runtimeFile }
 }
+
+# Pin .NET 10 and the startup command. The value goes in through a file (az reads @file) because the "|"
+# in DOTNETCORE|10.0 would otherwise be treated as a pipe by az.cmd.
+$fxFile = Join-Path ([System.IO.Path]::GetTempPath()) "booking-api-linux-fx-version.txt"
+[System.IO.File]::WriteAllText($fxFile, "DOTNETCORE|10.0")
+Invoke-Az webapp config set --resource-group $ResourceGroup --name $AppName --linux-fx-version "@$fxFile" `
+    --startup-file "dotnet BookingApi.Api.dll" -o none
+Remove-Item $fxFile
+$fxVersion = Invoke-Az webapp config show --resource-group $ResourceGroup --name $AppName --query linuxFxVersion -o tsv
+Write-Host "Runtime: $fxVersion"
 Invoke-Az webapp update --resource-group $ResourceGroup --name $AppName --https-only true -o none
-Invoke-Az webapp config set --resource-group $ResourceGroup --name $AppName --startup-file "dotnet BookingApi.Api.dll" -o none
 
 Write-Step "App settings and connection string"
 $settings = Get-AzJson webapp config appsettings list --resource-group $ResourceGroup --name $AppName
